@@ -478,6 +478,28 @@ ApplicationWindow {
         Label { textFormat: Text.PlainText; text: qsTr("Publishing…"); opacity: 0.7; font.pixelSize: 11 }
     }
 
+    // Neutral note: stories / blog posts are plain PubSub, not end-to-end encrypted (yet).
+    component E2eeNotice: RowLayout {
+        property alias text: noticeLabel.text
+        spacing: 6
+        ColorIcon {
+            Layout.alignment: Qt.AlignTop
+            implicitWidth: 14
+            implicitHeight: 14
+            source: window.iconBase + "info.svg"
+            color: Material.foreground
+            opacity: 0.6
+        }
+        Label {
+            id: noticeLabel
+            textFormat: Text.PlainText
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            opacity: 0.6
+            font.pixelSize: 11
+        }
+    }
+
     // Rust-backed objects (see src/backend.rs, src/model.rs, src/messages.rs, src/roster.rs).
     Backend { id: backend }
     ConversationModel { id: convModel }
@@ -4189,6 +4211,10 @@ ApplicationWindow {
                 opacity: 0.6
                 font.pixelSize: 11
             }
+            E2eeNotice {
+                Layout.fillWidth: true
+                text: qsTr("Stories are not end-to-end encrypted yet. Your server and your contacts' servers can read them. End-to-end encryption is planned.")
+            }
         }
     }
     Dialog {
@@ -6172,6 +6198,10 @@ ApplicationWindow {
                 opacity: 0.6
                 font.pixelSize: 11
             }
+            E2eeNotice {
+                Layout.fillWidth: true
+                text: qsTr("Blog posts are not end-to-end encrypted yet. Your server and your readers' servers can read them. End-to-end encryption is planned.")
+            }
         }
     }
     Dialog {
@@ -6400,6 +6430,11 @@ ApplicationWindow {
                         opacity: 0.6
                     }
                 }
+            }
+            E2eeNotice {
+                Layout.fillWidth: true
+                visible: window.feedPostCanComment
+                text: qsTr("Blog posts are not end-to-end encrypted yet. Your server and your readers' servers can read them. End-to-end encryption is planned.")
             }
             RowLayout {
                 Layout.fillWidth: true
