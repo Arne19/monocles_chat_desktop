@@ -3115,6 +3115,38 @@ async fn persist_and_emit_with_remote_id(
 }
 
 #[cfg(test)]
+mod reply_fallback_tests {
+    use super::strip_reply_fallback;
+    use minidom::Element;
+
+    fn content(fallback: &str) -> Element {
+        format!(
+            "<message xmlns='jabber:client'><reply xmlns='urn:xmpp:reply:0' id='m1'/>{fallback}</message>"
+        )
+        .parse()
+        .unwrap()
+    }
+
+    /// The reply fallback (here a sticker URL with key) is never stored.
+    #[test]
+    fn reply_fallback_is_stripped() {
+        let quote = "> aesgcm://up.example/s.webp#00ff\n\n";
+        let body = format!("{quote}nice");
+        let end = quote.chars().count();
+        let ranged = content(&format!(
+            "<fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:reply:0'>\
+             <body start='0' end='{end}'/></fallback>"
+        ));
+        assert_eq!(strip_reply_fallback(&ranged, &body), "nice");
+        // no range: the whole body is the fallback
+        let whole = content(
+            "<fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:reply:0'><body/></fallback>",
+        );
+        assert_eq!(strip_reply_fallback(&whole, &body), "");
+    }
+}
+
+#[cfg(test)]
 mod sticker_tests {
     use super::is_shortcode_only;
 

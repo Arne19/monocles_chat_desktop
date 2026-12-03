@@ -337,6 +337,37 @@ mod described_file_tests {
         assert_eq!(items[0].reply_quote, "");
     }
 
+    /// A reply to a retracted message quotes the tombstone, without its thumbnail.
+    #[test]
+    fn reply_to_a_retracted_message_quotes_a_tombstone() {
+        let mut gone = row(None, None, "");
+        gone.body = None;
+        gone.retracted = true;
+        gone.origin_id = Some("m1".into());
+        let mut answer = row(None, None, "nice");
+        answer.id = 2;
+        answer.reply_to = Some("m1".into());
+        let items = MessageItem::from_rows(&[gone, answer], true, false);
+        assert_eq!(items[1].reply_quote, "(message retracted)");
+        assert!(items[1].reply_quote_image.is_empty());
+    }
+
+    /// A reply to a moderated message quotes the removal.
+    #[test]
+    fn reply_to_a_moderated_message_quotes_the_removal() {
+        let mut removed = row(None, None, "");
+        removed.body = None;
+        removed.retracted = true;
+        removed.moderated = true;
+        removed.stanza_id = Some("s1".into());
+        let mut answer = row(None, None, "what was that?");
+        answer.id = 2;
+        answer.reply_to = Some("s1".into());
+        let items = MessageItem::from_rows(&[removed, answer], true, true);
+        assert_eq!(items[1].reply_quote, "(removed by a moderator)");
+        assert!(items[1].reply_quote_image.is_empty());
+    }
+
     /// Next to a thumbnail the media icon is dropped; without one it stays.
     #[test]
     fn a_thumbnail_replaces_the_media_icon() {
