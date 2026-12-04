@@ -6,7 +6,7 @@
 //! cached process-globally and populated by [`ensure_initialized`] at bootstrap.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
@@ -87,6 +87,31 @@ fn cache() -> &'static Mutex<HashMap<i64, OmemoStores>> {
 
 fn cached(account_id: i64) -> Option<OmemoStores> {
     cache().lock().unwrap().get(&account_id).cloned()
+}
+
+/// The lock that serialises loading, creating and replacing this account's own identity (and
+/// with it the [`cache`] entry).
+///
+/// [`load_or_create`] awaits the database and the keyring between its cache miss and its cache
+/// insert, and every stanza and command runs as its own task. Without this lock, two tasks
+/// arriving on a cold cache at first connect (bootstrap and an incoming message, say) would
+/// both mint an identity: both write the keyring and the identity row, the last one wins, and
+/// the other's identity may already be in the cache or in a published bundle. Writers that drop
+/// the cache entry after changing the identity on disk (the device-id switch, regeneration)
+/// take it too, so no loader that read the old state can re-insert it afterwards.
+///
+/// Lock order: innermost leaf, inside [`mxc_omemo::store::bundle_lock`] and
+/// [`mxc_omemo::store::session_lock`]. Only database and keyring work happens under it: never a
+/// network await, never another lock, never [`stores`] (it is not re-entrant).
+fn identity_lock(account_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(account_id)
+        .or_default()
+        .clone()
 }
 
 // --- session-establishment failure cache ------------------------------------
@@ -321,6 +346,17 @@ async fn load_or_create(store: &Store, cfg: &AccountConfig) -> anyhow::Result<(O
     if let Some(s) = cached(cfg.account_id) {
         return Ok((s, false));
     }
+    let lock = identity_lock(cfg.account_id);
+    let _guard = lock.lock().await;
+    // Another task may have loaded (or created) the identity while we waited.
+    if let Some(s) = cached(cfg.account_id) {
+        return Ok((s, false));
+    }
+    load_or_create_locked(store, cfg).await
+}
+
+/// [`load_or_create`] past a cache miss, with the account's [`identity_lock`] held.
+async fn load_or_create_locked(store: &Store, cfg: &AccountConfig) -> anyhow::Result<(OmemoStores, bool)> {
     let dev = store.omemo_own_device_id(cfg.account_id).await?;
     let id_bytes = secrets::retrieve(secrets::kinds::OMEMO_IDENTITY, &cfg.jid).await?;
     let pq_bytes = secrets::retrieve(secrets::kinds::OMEMO_PQ_IDENTITY, &cfg.jid).await?;
@@ -364,6 +400,9 @@ async fn load_or_create(store: &Store, cfg: &AccountConfig) -> anyhow::Result<(O
                 device_id,
             )
             .map_err(|e| anyhow::anyhow!("create omemo identity: {e}"))?;
+            // Marked BEFORE the id is stored: a crash in between leaves no identity row, so the
+            // next start creates a fresh one (and marks it again). Cleared by check_own_device_id.
+            set_device_id_pending(store, cfg.account_id, true).await?;
             store
                 .set_omemo_own_identity(cfg.account_id, device_id as i64, &s.identity_public_bytes(), true)
                 .await?;
@@ -406,6 +445,90 @@ pub async fn ensure_initialized(
         set_retired_device(store, cfg.account_id, None).await?;
     }
     Ok(())
+}
+
+/// The setting marking our device id as freshly generated and not yet checked against our own
+/// device list (see [`check_own_device_id`]). Nothing is published under the id while it is
+/// set. Installs whose id predates the check never carry it, so their id never changes.
+fn device_id_pending_key(account_id: i64) -> String {
+    format!("omemo2_device_id_pending:{account_id}")
+}
+
+/// Whether our device id is still unchecked. A failed read is an error, never "not pending":
+/// callers must then hold back, not publish an id that may be unchecked.
+async fn device_id_pending(store: &Store, account_id: i64) -> anyhow::Result<bool> {
+    Ok(store
+        .setting(&device_id_pending_key(account_id))
+        .await?
+        .is_some_and(|v| !v.is_empty()))
+}
+
+async fn set_device_id_pending(store: &Store, account_id: i64, pending: bool) -> anyhow::Result<()> {
+    store
+        .set_setting(&device_id_pending_key(account_id), if pending { "1" } else { "" })
+        .await?;
+    Ok(())
+}
+
+/// The account's stores, after making sure their device id may be published: a freshly
+/// generated id is checked against our own OMEMO2 device list once, and replaced by a free one
+/// if another device of the account already announces it. A list that cannot be read (anything
+/// but `item-not-found`, or one at the device cap) is an error: the id stays pending and
+/// nothing is published until the next bootstrap retries. Called with the bundle lock held.
+async fn check_own_device_id(w: &Writer, store: &Store, cfg: &AccountConfig) -> anyhow::Result<OmemoStores> {
+    let stores = stores(store, cfg).await?;
+    if !device_id_pending(store, cfg.account_id).await? {
+        return Ok(stores);
+    }
+    let current = stores.registration_id();
+    let listed = existing_device_list(fetch_device_list(w, cfg.bare()).await)
+        .map_err(|e| anyhow::anyhow!("own device id {current} stays unchecked, not publishing: {e}"))?;
+    if at_device_cap(&listed) {
+        anyhow::bail!(
+            "own device id {current} stays unchecked, not publishing: our device list is at the \
+             {MAX_DEVICES_PER_JID}-device cap"
+        );
+    }
+    match session::resolve_own_device_id(current, &listed) {
+        None => {
+            info!(device = current, "omemo: own device id is not in use, confirmed");
+            // Re-sync the accounts column too (idempotent): a crash during an earlier switch could
+            // have left it behind omemo_own_identity.
+            store.set_omemo_device_id(cfg.account_id, current as i64).await?;
+            set_device_id_pending(store, cfg.account_id, false).await?;
+            Ok(stores)
+        }
+        Some(new) => {
+            warn!(
+                old = current,
+                new,
+                "omemo: own device id is already used by another device of this account; switching"
+            );
+            // Nothing was published under the old id, so nothing has to be withdrawn.
+            {
+                // Under the identity lock: a loader must not read the old id and re-insert it
+                // into the cache after forget_stores below.
+                let lock = identity_lock(cfg.account_id);
+                let _guard = lock.lock().await;
+                store
+                    .set_omemo_own_identity(cfg.account_id, new as i64, &stores.identity_public_bytes(), true)
+                    .await?;
+                store.set_omemo_device_id(cfg.account_id, new as i64).await?;
+                set_device_id_pending(store, cfg.account_id, false).await?;
+                // Stores cloned before now carry the old registration id: refuse them.
+                mxc_omemo::store::bump_identity_generation(cfg.account_id);
+                forget_stores(cfg.account_id);
+            }
+            // Reload, so every later operation uses the new id.
+            stores_reloaded(store, cfg, new).await
+        }
+    }
+}
+
+async fn stores_reloaded(store: &Store, cfg: &AccountConfig, expected: u32) -> anyhow::Result<OmemoStores> {
+    let s = stores(store, cfg).await?;
+    anyhow::ensure!(s.registration_id() == expected, "own device id switch did not take effect");
+    Ok(s)
 }
 
 /// The setting under which a device id retired by [`regenerate_own_identity`] waits to be
@@ -461,16 +584,33 @@ pub async fn regenerate_own_identity(
         // Under the session lock (see mxc_omemo::store::session_lock): a session operation in
         // flight must not store its record back after the wipe.
         let session_lock = mxc_omemo::store::session_lock(cfg.account_id);
-        let _guard = session_lock.lock().await;
+        let session_guard = session_lock.lock().await;
+        // And under the identity lock (innermost): wipe, key deletion and cache drop happen as
+        // one step, so a concurrent loader either still sees the old identity in the cache or
+        // waits and mints the new one; it can never re-cache the old one after the wipe.
+        let identity = identity_lock(cfg.account_id);
+        let _identity_guard = identity.lock().await;
+        // Before the wipe, under the session lock: every session operation that ran before has
+        // finished (its writes are wiped below); every later one with stores of the old identity
+        // is refused (OmemoError::StaleIdentity) instead of building a session with the old key.
+        mxc_omemo::store::bump_identity_generation(cfg.account_id);
+        // Drop the now-stale cached stores at once, not after the wipe: if a wipe step below
+        // fails and returns early, the next stores() must reload from disk (with the current
+        // generation) instead of serving stale stores that every session operation refuses.
+        forget_stores(cfg.account_id);
         store.reset_omemo2_own_state(cfg.account_id).await?;
         store.reset_omemo2_peer_state(cfg.account_id).await?;
+        // The sessions are wiped; the keyring work below needs only the identity lock. Keyring
+        // calls can wait on an unlock prompt, and must not stall every encrypt and decrypt of
+        // the account meanwhile. (Releasing the outer lock first is safe: order only matters
+        // when acquiring.)
+        drop(session_guard);
+        // Belt and braces: load_or_create would overwrite these anyway once the own-identity
+        // row is gone, but a possibly compromised private key should not linger in the keyring
+        // for even a moment longer than necessary.
+        let _ = secrets::delete(secrets::kinds::OMEMO_IDENTITY, &cfg.jid).await;
+        let _ = secrets::delete(secrets::kinds::OMEMO_PQ_IDENTITY, &cfg.jid).await;
     }
-    // Belt and braces: load_or_create would overwrite these anyway once the own-identity row
-    // is gone, but a possibly compromised private key should not linger in the keyring for
-    // even a moment longer than necessary.
-    let _ = secrets::delete(secrets::kinds::OMEMO_IDENTITY, &cfg.jid).await;
-    let _ = secrets::delete(secrets::kinds::OMEMO_PQ_IDENTITY, &cfg.jid).await;
-    forget_stores(cfg.account_id);
     forget_caches(cfg.account_id);
     // Retract the old bundle so peers can no longer fetch the retired (possibly compromised)
     // key material. Best-effort: the node item may already be gone.
@@ -507,7 +647,7 @@ async fn maintain_and_republish_locked(
     store: &Store,
     cfg: &AccountConfig,
 ) -> anyhow::Result<u32> {
-    let stores = stores(store, cfg).await?;
+    let stores = check_own_device_id(w, store, cfg).await?;
     let device_id = stores.registration_id();
     let bundle = session::maintain_bundle(
         &stores,
@@ -883,6 +1023,8 @@ pub async fn handle_device_list_event(
     if own {
         if at_device_cap(&devices) && own_device.is_some_and(|d| !devices.contains(&d)) {
             warn!(cap = MAX_DEVICES_PER_JID, "omemo: our device list is at the device cap; not re-announcing from it");
+        } else if own_device.is_some() && device_id_pending(store, cfg.account_id).await.unwrap_or(true) {
+            debug!("omemo: own device id not yet checked for collisions; not re-announcing it");
         } else if let Some(device) = own_device.filter(|d| !devices.contains(d)) {
             if may_reannounce_own_device(cfg.account_id) {
                 info!(device, "omemo: our device is missing from our device list; re-announcing it");
@@ -1678,6 +1820,27 @@ pub async fn decrypt_message(
         key_transport: is_key_transport,
         heartbeat_due,
     })
+}
+
+#[cfg(test)]
+mod identity_lock_tests {
+    use super::identity_lock;
+    use std::sync::Arc;
+
+    #[test]
+    fn one_lock_per_account() {
+        assert!(Arc::ptr_eq(&identity_lock(9001), &identity_lock(9001)));
+        assert!(!Arc::ptr_eq(&identity_lock(9001), &identity_lock(9002)));
+    }
+
+    #[test]
+    fn second_loader_waits() {
+        let lock = identity_lock(9003);
+        let guard = lock.try_lock().expect("first loader takes it");
+        assert!(identity_lock(9003).try_lock().is_err(), "a second loader must wait");
+        drop(guard);
+        assert!(identity_lock(9003).try_lock().is_ok());
+    }
 }
 
 #[cfg(test)]

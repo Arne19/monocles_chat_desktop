@@ -51,7 +51,8 @@ fn parts(address: &ProtocolAddress) -> (String, i64) {
 /// Keyed by account rather than held in [`OmemoStores`], so that a store rebuilt after an
 /// identity change still shares it with tasks holding the old one.
 ///
-/// Lock order: innermost. Hold it only around the libsignal call (store and database work) -
+/// Lock order: inside [`bundle_lock`]; only the own-identity lock in `mxc-proto`'s OMEMO module
+/// (a leaf) nests inside it. Hold it only around the libsignal call (store and database work) -
 /// never across network awaits, and never while calling something that takes it again (the
 /// mutex is not re-entrant).
 pub fn session_lock(account_id: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -90,6 +91,36 @@ pub fn bundle_lock(account_id: i64) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// This account's own-identity generation: bumped (by [`bump_identity_generation`]) whenever the
+/// own identity or device id is replaced. [`OmemoStores`] remember the generation they were
+/// built in, and every session operation refuses stores of an older one (see
+/// [`OmemoStores::is_current`]) — a task that cloned the stores before an identity
+/// regeneration must not build or advance a session with the old, possibly compromised key
+/// after the wipe.
+fn identity_generation_cell(account_id: i64) -> Arc<std::sync::atomic::AtomicU64> {
+    static GENERATIONS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<i64, Arc<std::sync::atomic::AtomicU64>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    GENERATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(account_id)
+        .or_default()
+        .clone()
+}
+
+/// The account's current own-identity generation.
+pub fn identity_generation(account_id: i64) -> u64 {
+    identity_generation_cell(account_id).load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Mark every existing [`OmemoStores`] of this account as stale. Call it with the
+/// [`session_lock`] held (or before anything is published under the old identity), before the
+/// old identity's state is wiped or replaced.
+pub fn bump_identity_generation(account_id: i64) {
+    identity_generation_cell(account_id).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Holder that vends the five per-account store views.
 #[derive(Clone)]
 pub struct OmemoStores {
@@ -100,6 +131,8 @@ pub struct OmemoStores {
     /// Post-quantum (ML-DSA-87) half of the hybrid identity. `Arc` because
     /// `PqIdentityKeyPair` is not `Copy`/`Clone` and `OmemoStores` is cloned per store view.
     pq_identity: Arc<PqIdentityKeyPair>,
+    /// [`identity_generation`] when these stores were built.
+    generation: u64,
 }
 
 impl OmemoStores {
@@ -116,7 +149,13 @@ impl OmemoStores {
             identity,
             registration_id,
             pq_identity: Arc::new(pq_identity),
+            generation: identity_generation(account_id),
         }
+    }
+    /// False once the account's own identity (or device id) was replaced after these stores
+    /// were built: session operations then refuse them ([`crate::OmemoError::StaleIdentity`]).
+    pub fn is_current(&self) -> bool {
+        self.generation == identity_generation(self.account_id)
     }
     /// [`session_lock`] of this account.
     pub fn session_lock(&self) -> Arc<tokio::sync::Mutex<()>> {

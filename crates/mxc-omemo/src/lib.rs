@@ -44,6 +44,8 @@ pub enum OmemoError {
     Signal(String),
     #[error("aead: {0}")]
     Aead(String),
+    #[error("own OMEMO identity was replaced; retry with the current one")]
+    StaleIdentity,
 }
 
 impl From<libsignal_protocol::SignalProtocolError> for OmemoError {

@@ -197,6 +197,10 @@ pub async fn verify_pq_auth(
     header_kex: &[KexEntry],
     auth: Option<&PqAuth>,
 ) -> Result<Option<VerifiedHandshake>> {
+    // Stores of a replaced own identity must not pin into the freshly wiped peer state.
+    if !stores.is_current() {
+        return Err(OmemoError::StaleIdentity);
+    }
     let mut sender_ik: Option<IdentityKey> = None;
     for (data, kex) in candidates {
         if !*kex {
@@ -481,9 +485,36 @@ pub fn generate_identity() -> (IdentityKeyPair, PqIdentityKeyPair, u32) {
     let mut rng = rand::rng();
     let identity = IdentityKeyPair::generate(&mut rng);
     let pq_identity = PqIdentityKeyPair::generate(&mut rng);
-    // OMEMO device ids are positive 31-bit integers.
-    let device_id = (rng.next_u32() & 0x7fff_ffff).max(1);
+    let device_id = random_device_id(&mut rng);
     (identity, pq_identity, device_id)
+}
+
+/// A random OMEMO device id: a positive 31-bit integer (1..=2^31-1), as on Android.
+fn random_device_id<R: RngCore + ?Sized>(rng: &mut R) -> u32 {
+    (rng.next_u32() & 0x7fff_ffff).max(1)
+}
+
+/// Collision check for a freshly generated own device id, run before anything is published
+/// under it: `None` if no device in our own device list (`listed`) uses `own`, else a new id
+/// that is neither listed nor `own`. Mirrors monocles Android's `OwnDeviceIdCheck`.
+pub fn resolve_own_device_id(own: u32, listed: &[u32]) -> Option<u32> {
+    resolve_own_device_id_with(own, listed, &mut rand::rng())
+}
+
+fn resolve_own_device_id_with<R: RngCore + ?Sized>(
+    own: u32,
+    listed: &[u32],
+    rng: &mut R,
+) -> Option<u32> {
+    if !listed.contains(&own) {
+        return None;
+    }
+    loop {
+        let candidate = random_device_id(rng);
+        if candidate != own && !listed.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
 }
 
 /// Generate a fresh post-quantum (ML-DSA-87) identity key pair, serialized. Used to
@@ -975,6 +1006,11 @@ pub async fn establish_session(
     remote: &DeviceAddr,
     bundle: &Bundle,
 ) -> Result<()> {
+    // Early exit for stores of a replaced identity (they would only pin and then be refused
+    // under the session lock below, which is the authoritative check).
+    if !stores.is_current() {
+        return Err(OmemoError::StaleIdentity);
+    }
     if !bundle.supports_pqxdh() {
         return Err(OmemoError::NoPqxdh);
     }
@@ -1076,6 +1112,11 @@ pub async fn establish_session(
     // [`crate::store::session_lock`]); the bundle was fetched before, outside it.
     let session_lock = stores.session_lock();
     let _guard = session_lock.lock().await;
+    if !stores.is_current() {
+        // Built before our own identity was replaced (see crate::store::bump_identity_generation):
+        // never build or advance a session with the old key.
+        return Err(OmemoError::StaleIdentity);
+    }
     process_prekey_bundle(
         &remote_addr,
         &local_addr,
@@ -1220,6 +1261,11 @@ pub async fn encrypt(
     // the load → ratchet → store of this encrypt (see [`crate::store::session_lock`]).
     let session_lock = stores.session_lock();
     let _guard = session_lock.lock().await;
+    if !stores.is_current() {
+        // Built before our own identity was replaced (see crate::store::bump_identity_generation):
+        // never build or advance a session with the old key.
+        return Err(OmemoError::StaleIdentity);
+    }
     for r in recipients {
         let remote_addr = protocol_address(&r.jid, r.device_id)?;
         let mut sess = stores.session_store();
@@ -1279,6 +1325,11 @@ pub async fn decrypt(
     // the payload is opened.
     let session_lock = stores.session_lock();
     let guard = session_lock.lock().await;
+    if !stores.is_current() {
+        // Built before our own identity was replaced (see crate::store::bump_identity_generation):
+        // never build or advance a session with the old key.
+        return Err(OmemoError::StaleIdentity);
+    }
     let message_key = if is_kex {
         let msg = PreKeySignalMessage::try_from(wrapped_key)?;
         let mut pre = stores.pre_key_store();
@@ -1367,6 +1418,50 @@ fn ec_raw(bytes: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use mxc_store::Store;
+
+    /// Returns the scripted u32 values in order (for the device-id collision tests).
+    struct Scripted(std::collections::VecDeque<u32>);
+
+    impl RngCore for Scripted {
+        fn next_u32(&mut self) -> u32 {
+            self.0.pop_front().expect("scripted rng exhausted")
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.next_u32() as u64
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            for b in dest {
+                *b = self.next_u32() as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn unused_own_device_id_is_kept() {
+        assert_eq!(resolve_own_device_id(42, &[1, 2, 3]), None);
+        assert_eq!(resolve_own_device_id(42, &[]), None);
+    }
+
+    #[test]
+    fn taken_own_device_id_is_replaced() {
+        let new = resolve_own_device_id(42, &[42, 7]).expect("must be replaced");
+        assert!(new != 42 && new != 7);
+        assert!((1..=0x7fff_ffff).contains(&new));
+    }
+
+    #[test]
+    fn replacement_skips_every_taken_id() {
+        // 42 = own, 7 = listed, 0 maps to 1 = listed, 0x8000_0063 masks to 99 = free.
+        let mut rng = Scripted([42, 7, 0, 0x8000_0063].into_iter().collect());
+        assert_eq!(resolve_own_device_id_with(42, &[42, 7, 1], &mut rng), Some(99));
+    }
+
+    #[test]
+    fn device_ids_stay_in_range() {
+        let mut rng = Scripted([0, u32::MAX].into_iter().collect());
+        assert_eq!(random_device_id(&mut rng), 1);
+        assert_eq!(random_device_id(&mut rng), 0x7fff_ffff);
+    }
 
     async fn party(jid: &str) -> (OmemoStores, u32) {
         let store = Store::open_in_memory().await.unwrap();
@@ -1688,6 +1783,39 @@ mod tests {
     /// `<pq-auth>` (proto-XEP §4.9.7): a pre-key message is accepted only with a valid handshake
     /// signature by BOTH of the sender's identity keys, and only under the PQ identity pinned for
     /// it. Runs the real verification against a real PQXDH pre-key message.
+    /// Stores built before the own identity was replaced are refused by every session operation,
+    /// before anything is read or written; stores built afterwards are current again. Uses its
+    /// own account ids, so the global generation counter does not touch other tests' stores.
+    #[tokio::test]
+    async fn stores_of_a_replaced_identity_are_refused() {
+        const ACCOUNT: i64 = 9_100_001;
+        let (bob, bob_dev) = party("bob@example.com").await;
+        let bob_bundle = generate_and_store_prekeys(&bob, 1, 1000, 100, 5).await.unwrap();
+        let bob_addr = DeviceAddr { jid: "bob@example.com".into(), device_id: bob_dev };
+        let store = Store::open_in_memory().await.unwrap();
+        let (identity, pq_identity, dev) = generate_identity();
+        let old = OmemoStores::new(store.clone(), ACCOUNT, identity, dev, pq_identity);
+        assert!(old.is_current());
+
+        crate::store::bump_identity_generation(ACCOUNT);
+        assert!(!old.is_current());
+        let refused = establish_session(&old, "alice@example.com", dev, &bob_addr, &bob_bundle).await;
+        assert!(matches!(refused, Err(OmemoError::StaleIdentity)), "{refused:?}");
+        let refused =
+            encrypt(&old, "alice@example.com", dev, &[bob_addr.clone()], Some("bob@example.com"), b"hi").await;
+        assert!(matches!(refused, Err(OmemoError::StaleIdentity)));
+        let refused =
+            decrypt(&old, "alice@example.com", dev, &bob_addr, None, b"x", false, b"y", None).await;
+        assert!(matches!(refused, Err(OmemoError::StaleIdentity)), "{refused:?}");
+        let refused = verify_pq_auth(&old, &bob_addr, &[], &[], None).await;
+        assert!(matches!(refused, Err(OmemoError::StaleIdentity)));
+
+        let (identity, pq_identity, dev) = generate_identity();
+        let new = OmemoStores::new(store, ACCOUNT, identity, dev, pq_identity);
+        assert!(new.is_current());
+        assert!(!old.is_current());
+    }
+
     #[tokio::test]
     async fn pq_auth_authenticates_the_handshake() {
         let (bob, bob_dev) = party("bob@example.com").await;
