@@ -29,20 +29,32 @@ pub const AUTO_DOWNLOAD_LIMIT: u64 = 16 * 1024 * 1024;
 /// Size cap for a file the user explicitly chose to download.
 pub const MANUAL_DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 
-/// The client for uploads (PUT to the account's own upload slot).
+/// The client for uploads (PUT to the account's own upload slot). With "Post-quantum TLS only"
+/// a separate client (and so a separate connection pool) is used, so a connection opened before
+/// the switch was turned on is never reused.
 fn http_client() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| build_client(false))
+    static PQ: OnceLock<reqwest::Client> = OnceLock::new();
+    if crate::connect::pq_tls_required() {
+        PQ.get_or_init(|| build_client(false, true))
+    } else {
+        C.get_or_init(|| build_client(false, false))
+    }
 }
 
 /// The client for downloads from sender-chosen URLs: like [`http_client`], but every host name
 /// (also of each redirect hop) goes through [`PublicOnlyResolver`].
 fn download_client() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| build_client(true))
+    static PQ: OnceLock<reqwest::Client> = OnceLock::new();
+    if crate::connect::pq_tls_required() {
+        PQ.get_or_init(|| build_client(true, true))
+    } else {
+        C.get_or_init(|| build_client(true, false))
+    }
 }
 
-fn build_client(public_only: bool) -> reqwest::Client {
+fn build_client(public_only: bool, pq: bool) -> reqwest::Client {
     let builder = reqwest::Client::builder();
     let builder = if public_only {
         builder.dns_resolver(std::sync::Arc::new(PublicOnlyResolver {
@@ -57,10 +69,14 @@ fn build_client(public_only: bool) -> reqwest::Client {
         builder
     };
     // The system's roots minus the refused ones (tls_roots). If they can't be read, keep
-    // reqwest's default platform verifier as before.
-    let builder = match crate::tls_roots::http_roots() {
-        Some(roots) => builder.tls_certs_only(roots),
-        None => builder,
+    // reqwest's default platform verifier as before. Post-quantum: our own rustls config.
+    let builder = if pq {
+        builder.tls_backend_preconfigured(crate::tls_roots::pq_http_tls_config())
+    } else {
+        match crate::tls_roots::http_roots() {
+            Some(roots) => builder.tls_certs_only(roots),
+            None => builder,
+        }
     };
     builder
         // A sender-chosen server must not be able to hang a download forever.

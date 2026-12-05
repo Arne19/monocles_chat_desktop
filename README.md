@@ -14,7 +14,8 @@ monocles clients, for byte-level interop with monocles chat for Android.
 - **WebXDC mini-apps** (QtWebEngine) with realtime/status-update sync
 - Offline support: cached conversations on startup, outbox for messages sent while offline
 - Hardened connections: **DNSSEC**-validated server lookup, **DANE** certificate checks
-  (optionally enforced), **TLS 1.3 only** by default, channel binding and SCRAM downgrade
+  (optionally enforced), **TLS 1.3 only** by default, optional **post-quantum TLS only**
+  (hybrid X25519MLKEM768 key exchange for XMPP and HTTP), channel binding and SCRAM downgrade
   protection (XEP-0440 / XEP-0474), never PLAIN after SCRAM
 - **Message styling** (XEP-0393): `*bold*`, `_italic_`, `~strike~`, monospace and code blocks
 

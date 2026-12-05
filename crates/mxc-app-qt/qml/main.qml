@@ -5248,6 +5248,27 @@ ApplicationWindow {
                     ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 1
+                        Label { textFormat: Text.PlainText; text: qsTr("Post-quantum TLS only"); font.pixelSize: 13 }
+                        Label {
+                            textFormat: Text.PlainText
+                            Layout.fillWidth: true
+                            text: qsTr("Only connect with a hybrid post-quantum key exchange (X25519MLKEM768, needs TLS 1.3). Servers and upload hosts without support will fail to connect.")
+                            wrapMode: Text.Wrap
+                            opacity: 0.6
+                            font.pixelSize: 11
+                        }
+                    }
+                    Switch {
+                        checked: backend.requirePqTls
+                        onToggled: backend.changeRequirePqTls(checked)
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
                         Label { textFormat: Text.PlainText; text: qsTr("Enforce DANE"); font.pixelSize: 13 }
                         Label {
                             textFormat: Text.PlainText

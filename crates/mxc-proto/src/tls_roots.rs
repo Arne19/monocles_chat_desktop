@@ -55,14 +55,8 @@ pub fn xmpp_roots() -> Arc<rustls::RootCertStore> {
 /// be read or is empty; the caller then keeps reqwest's default (the unfiltered platform
 /// verifier) rather than leaving the app without working HTTPS.
 pub fn http_roots() -> Option<Vec<reqwest::Certificate>> {
-    let loaded = rustls_native_certs::load_native_certs();
-    for e in &loaded.errors {
-        tracing::warn!(error = %e, "loading a system root certificate");
-    }
-    let certs: Vec<reqwest::Certificate> = loaded
-        .certs
+    let certs: Vec<reqwest::Certificate> = system_roots_der()
         .iter()
-        .filter(|der| !is_blocked(der.as_ref()))
         .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
         .collect();
     if certs.is_empty() {
@@ -72,9 +66,64 @@ pub fn http_roots() -> Option<Vec<reqwest::Certificate>> {
     Some(certs)
 }
 
+/// The operating system's root certificates without the blocked ones.
+fn system_roots_der() -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    let loaded = rustls_native_certs::load_native_certs();
+    for e in &loaded.errors {
+        tracing::warn!(error = %e, "loading a system root certificate");
+    }
+    loaded.certs.into_iter().filter(|der| !is_blocked(der.as_ref())).collect()
+}
+
+/// TLS for HTTP while "Post-quantum TLS only" is on: TLS 1.3 with X25519MLKEM768 as the only
+/// key exchange group, verified against the same roots as [`http_roots`]. If the system store
+/// can't be read, the Mozilla bundle without the blocked roots ([`xmpp_roots`]) is used: the
+/// unfiltered platform verifier reqwest would fall back to can't take a custom crypto provider.
+pub fn pq_http_tls_config() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    for der in system_roots_der() {
+        let _ = roots.add(der);
+    }
+    let roots = if roots.is_empty() {
+        tracing::warn!("no usable system root certificates for post-quantum HTTP; using the bundled roots");
+        xmpp_roots()
+    } else {
+        Arc::new(roots)
+    };
+    let mut config = rustls::ClientConfig::builder_with_provider(crate::connect::kx_provider(true))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 is supported")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // reqwest doesn't add ALPN to a preconfigured config; it's built without HTTP/2 here
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_http_config_offers_only_the_hybrid_group() {
+        let config = pq_http_tls_config();
+        let names: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names, vec![rustls::NamedGroup::X25519MLKEM768]);
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    /// A real handshake with the post-quantum-only HTTP config. Needs network:
+    /// `cargo test -p mxc-proto -- --ignored live_pq_http`
+    #[tokio::test]
+    #[ignore]
+    async fn live_pq_http_handshake_with_a_pq_server() {
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(pq_http_tls_config())
+            .build()
+            .unwrap();
+        let response = client.get("https://cloudflare.com/cdn-cgi/trace").send().await;
+        assert!(response.is_ok(), "{response:?}");
+    }
 
     #[test]
     fn blocklist_entries_are_sha256_hex() {

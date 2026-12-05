@@ -215,36 +215,49 @@ pub fn attribution(template: &str) -> String {
 /// The client for tile downloads: the system's roots, bounded timeouts, and redirects that stay
 /// on https and never go to a hidden-service name. The server is the user's choice, so a
 /// self-hosted tile server on the LAN is allowed (unlike sender-chosen file URLs).
+/// With "Post-quantum TLS only" a separate client (own connection pool) with the post-quantum
+/// TLS config is used.
 fn tile_client() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| {
-        let builder = reqwest::Client::builder();
-        let builder = match crate::tls_roots::http_roots() {
+    static PQ: OnceLock<reqwest::Client> = OnceLock::new();
+    if crate::connect::pq_tls_required() {
+        PQ.get_or_init(|| build_tile_client(true))
+    } else {
+        C.get_or_init(|| build_tile_client(false))
+    }
+}
+
+fn build_tile_client(pq: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder();
+    let builder = if pq {
+        builder.tls_backend_preconfigured(crate::tls_roots::pq_http_tls_config())
+    } else {
+        match crate::tls_roots::http_roots() {
             Some(roots) => builder.tls_certs_only(roots),
             None => builder,
-        };
-        builder
-            // tile servers' usage policies (OSM's among them) require an identifying user agent
-            .user_agent(concat!("monocles-chat-desktop/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(20))
-            .read_timeout(std::time::Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let hidden = matches!(
-                    attempt.url().host(),
-                    Some(url::Host::Domain(h)) if crate::hidden::is_hidden_service_host(h)
-                );
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if attempt.url().scheme() != "https" || hidden {
-                    // http would send the tile coordinates (the location) in cleartext
-                    attempt.error("refusing redirect to a non-https or hidden-service address")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .build()
-            .expect("reqwest client")
-    })
+        }
+    };
+    builder
+        // tile servers' usage policies (OSM's among them) require an identifying user agent
+        .user_agent(concat!("monocles-chat-desktop/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let hidden = matches!(
+                attempt.url().host(),
+                Some(url::Host::Domain(h)) if crate::hidden::is_hidden_service_host(h)
+            );
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() != "https" || hidden {
+                // http would send the tile coordinates (the location) in cleartext
+                attempt.error("refusing redirect to a non-https or hidden-service address")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .expect("reqwest client")
 }
 
 /// Fetches one tile; `Ok(None)` for a 404 (servers with partial coverage).

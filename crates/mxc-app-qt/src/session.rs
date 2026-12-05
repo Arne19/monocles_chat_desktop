@@ -1815,17 +1815,18 @@ async fn run_session(jid: String, password: String, qt: CxxQtThread<Backend>, ma
             runtime().spawn(async move {
                 let (policy, dot) = match crate::session::store().await {
                     Ok(s) => {
+                        // the policy first: load() sets the post-quantum flag the HTTP clients
+                        // read, before map previews can fetch tiles
+                        let policy = mxc_proto::connect::TlsPolicy::load(&s).await;
                         crate::map_preview::load(s).await;
-                        (
-                            mxc_proto::connect::TlsPolicy::load(&s).await,
-                            mxc_proto::connect::dns_over_tls_server(&s).await,
-                        )
+                        (policy, mxc_proto::connect::dns_over_tls_server(&s).await)
                     }
                     Err(_) => (mxc_proto::connect::TlsPolicy::default(), None),
                 };
                 let (show_maps, tile_server) = crate::map_preview::current();
                 let _ = qt.queue(move |mut backend: Pin<&mut Backend>| {
                     backend.as_mut().set_require_tls13(policy.require_tls13);
+                    backend.as_mut().set_require_pq_tls(policy.require_pq_tls);
                     backend.as_mut().set_enforce_dane(policy.enforce_dane);
                     backend.as_mut().set_dane_pinning(policy.dane_pinning);
                     backend.as_mut().set_dns_server_dot(QString::from(&dot.unwrap_or_default()));
@@ -3489,7 +3490,11 @@ fn link_security_text(security: &mxc_proto::connect::LinkSecurity) -> String {
         "Not DNSSEC verified"
     };
     let tls = if security.tls13 { "TLS 1.3" } else { "TLS 1.2" };
-    format!("{dns} · {tls}")
+    if security.pq {
+        format!("{dns} · {tls} · post-quantum")
+    } else {
+        format!("{dns} · {tls}")
+    }
 }
 
 fn set_link_security(qt: &CxxQtThread<Backend>, text: String) {

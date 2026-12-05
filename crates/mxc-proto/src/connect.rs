@@ -21,6 +21,10 @@
 //!   *and* any CNAME/DNAME that led to them. Otherwise an unsigned (forged) CNAME could point
 //!   into a zone the attacker signs themselves.
 //! * **TLS 1.3 only** when "Require TLS 1.3" is on (the default), else TLS 1.2 or 1.3.
+//! * **Post-quantum TLS only** when "Post-quantum TLS only" is on (default off, as on Android):
+//!   the hybrid X25519MLKEM768 key exchange is the only group offered (TLS 1.3), and the
+//!   negotiated group is checked again after the handshake. The same switch covers HTTP
+//!   (uploads, downloads, map tiles) through [`pq_tls_required`].
 //! * **Name servers**: every system name server validates on its own, and the first secure
 //!   answer wins, so a resolver that strips DNSSEC data next to a good one doesn't cost DNSSEC
 //!   or DANE (it would turn a signed zone's answers bogus). With a **DNS-over-TLS** server set,
@@ -64,6 +68,8 @@ use tokio_xmpp::Error;
 
 /// `settings` keys (app-wide, read on every connection attempt).
 pub const SETTING_REQUIRE_TLS13: &str = "require_tls_v1_3";
+/// Only allow the hybrid post-quantum key exchange (X25519MLKEM768); same key as Android.
+pub const SETTING_REQUIRE_PQ_TLS: &str = "require_pq_tls";
 pub const SETTING_ENFORCE_DANE: &str = "enforce_dane";
 /// Whether an account's DANE pin enforces DANE (default on, as on Android).
 pub const SETTING_DANE_PINNING: &str = "dane_pinning";
@@ -78,11 +84,15 @@ pub struct LinkSecurity {
     pub dnssec: bool,
     pub dane: bool,
     pub tls13: bool,
+    /// The key exchange was the hybrid post-quantum X25519MLKEM768.
+    pub pq: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TlsPolicy {
     pub require_tls13: bool,
+    /// Offer only the hybrid post-quantum key exchange (implies TLS 1.3).
+    pub require_pq_tls: bool,
     pub enforce_dane: bool,
     /// Whether an account's DANE pin enforces DANE. When off, pins are still recorded (so
     /// turning it back on restores the protection), but only `enforce_dane` enforces DANE.
@@ -91,8 +101,38 @@ pub struct TlsPolicy {
 
 impl Default for TlsPolicy {
     fn default() -> Self {
-        Self { require_tls13: true, enforce_dane: false, dane_pinning: true }
+        Self { require_tls13: true, require_pq_tls: false, enforce_dane: false, dane_pinning: true }
     }
+}
+
+/// Mirror of the "Post-quantum TLS only" setting for the HTTP clients, which pick their client
+/// synchronously. Set by every [`TlsPolicy::load`] (startup and each connection attempt) and when
+/// the user changes the switch.
+static PQ_TLS_REQUIRED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_pq_tls_required(value: bool) {
+    PQ_TLS_REQUIRED.store(value, Ordering::SeqCst);
+}
+
+/// Whether TLS connections must use the hybrid post-quantum key exchange.
+pub fn pq_tls_required() -> bool {
+    PQ_TLS_REQUIRED.load(Ordering::SeqCst)
+}
+
+/// The aws-lc-rs provider; with `require_pq`, X25519MLKEM768 is the only key exchange group,
+/// so a server can't settle on a classical one.
+pub fn kx_provider(require_pq: bool) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if require_pq {
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    }
+    Arc::new(provider)
+}
+
+/// Whether the connection's key exchange was X25519MLKEM768.
+pub fn is_post_quantum(connection: &rustls::CommonState) -> bool {
+    connection.negotiated_key_exchange_group().map(|g| g.name())
+        == Some(rustls::NamedGroup::X25519MLKEM768)
 }
 
 impl TlsPolicy {
@@ -100,11 +140,14 @@ impl TlsPolicy {
     pub async fn load(store: &mxc_store::Store) -> Self {
         let flag = |v: Option<String>, default: bool| v.map(|v| v == "1").unwrap_or(default);
         let d = Self::default();
-        Self {
+        let policy = Self {
             require_tls13: flag(store.setting(SETTING_REQUIRE_TLS13).await.ok().flatten(), d.require_tls13),
+            require_pq_tls: flag(store.setting(SETTING_REQUIRE_PQ_TLS).await.ok().flatten(), d.require_pq_tls),
             enforce_dane: flag(store.setting(SETTING_ENFORCE_DANE).await.ok().flatten(), d.enforce_dane),
             dane_pinning: flag(store.setting(SETTING_DANE_PINNING).await.ok().flatten(), d.dane_pinning),
-        }
+        };
+        set_pq_tls_required(policy.require_pq_tls);
+        policy
     }
 }
 
@@ -891,11 +934,12 @@ static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TL
 static TLS12_AND_13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
 
 fn protocol_versions(policy: TlsPolicy) -> &'static [&'static rustls::SupportedProtocolVersion] {
-    if policy.require_tls13 { TLS13_ONLY } else { TLS12_AND_13 }
+    // hybrid post-quantum groups only exist in TLS 1.3
+    if policy.require_tls13 || policy.require_pq_tls { TLS13_ONLY } else { TLS12_AND_13 }
 }
 
 fn tls_config(policy: TlsPolicy, verifier: DaneVerifier) -> Result<rustls::ClientConfig, Error> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = kx_provider(policy.require_pq_tls);
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(protocol_versions(policy))
         .map_err(|e| Error::Io(std::io::Error::other(e)))?
@@ -991,6 +1035,13 @@ impl SecureConnector {
 
         let (_, connection) = tls.get_ref();
         let tls13 = connection.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+        let pq = is_post_quantum(connection);
+        // second line of defence: only the hybrid group was offered, so this can't normally fail
+        if policy.require_pq_tls && !pq {
+            let group = connection.negotiated_key_exchange_group().map(|g| g.name());
+            tracing::warn!(host = %endpoint.host, ?group, "post-quantum TLS required but not negotiated");
+            return Err(Error::Io(std::io::Error::other("post-quantum TLS required but not negotiated")));
+        }
         let binding = if tls13 {
             let data = connection
                 .export_keying_material(vec![0u8; 32], b"EXPORTER-Channel-Binding", None)
@@ -1000,8 +1051,8 @@ impl SecureConnector {
             ChannelBinding::None
         };
         let dane = verified.load(Ordering::SeqCst);
-        *self.report.lock().unwrap() = LinkSecurity { dnssec, dane, tls13 };
-        tracing::info!(host = %endpoint.host, port = endpoint.port, direct_tls = endpoint.direct_tls, dnssec, dane, tls13, "connected");
+        *self.report.lock().unwrap() = LinkSecurity { dnssec, dane, tls13, pq };
+        tracing::info!(host = %endpoint.host, port = endpoint.port, direct_tls = endpoint.direct_tls, dnssec, dane, tls13, pq, "connected");
         Ok((initiate_stream(BufStream::new(tls), ns, header(domain), timeouts).await?, binding))
     }
 }
@@ -1429,7 +1480,30 @@ mod tests {
 
     #[test]
     fn policy_defaults_match_android() {
-        assert_eq!(TlsPolicy::default(), TlsPolicy { require_tls13: true, enforce_dane: false, dane_pinning: true });
+        assert_eq!(
+            TlsPolicy::default(),
+            TlsPolicy { require_tls13: true, require_pq_tls: false, enforce_dane: false, dane_pinning: true }
+        );
+    }
+
+    #[test]
+    fn pq_policy_offers_only_the_hybrid_group() {
+        let pq = kx_provider(true);
+        let names: Vec<_> = pq.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names, vec![rustls::NamedGroup::X25519MLKEM768]);
+        // the classical provider still offers more than the hybrid group
+        assert!(kx_provider(false).kx_groups.len() > 1);
+        // PQ implies TLS 1.3, even with "Require TLS 1.3" off
+        let versions = protocol_versions(TlsPolicy { require_tls13: false, require_pq_tls: true, ..TlsPolicy::default() });
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, rustls::ProtocolVersion::TLSv1_3);
+        let verifier = DaneVerifier {
+            pkix: pkix_verifier().unwrap(),
+            tlsa: Tlsa::Unavailable,
+            enforce: false,
+            verified: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(tls_config(TlsPolicy { require_pq_tls: true, ..TlsPolicy::default() }, verifier).is_ok());
     }
 
     #[test]
@@ -1479,10 +1553,14 @@ mod tests {
         store.set_setting(SETTING_ENFORCE_DANE, "1").await.unwrap();
         assert_eq!(
             TlsPolicy::load(&store).await,
-            TlsPolicy { require_tls13: false, enforce_dane: true, dane_pinning: true }
+            TlsPolicy { require_tls13: false, require_pq_tls: false, enforce_dane: true, dane_pinning: true }
         );
         store.set_setting(SETTING_DANE_PINNING, "0").await.unwrap();
         assert!(!TlsPolicy::load(&store).await.dane_pinning);
+        store.set_setting(SETTING_REQUIRE_PQ_TLS, "1").await.unwrap();
+        assert!(TlsPolicy::load(&store).await.require_pq_tls);
+        store.set_setting(SETTING_REQUIRE_PQ_TLS, "0").await.unwrap();
+        assert!(!TlsPolicy::load(&store).await.require_pq_tls);
     }
 
     #[tokio::test]
@@ -1735,7 +1813,7 @@ mod tests {
         };
         let (ok, sec) = connect("monocles.eu").await;
         assert!(ok.is_ok());
-        assert_eq!(sec, LinkSecurity { dnssec: true, dane: true, tls13: true });
+        assert_eq!(sec, LinkSecurity { dnssec: true, dane: true, tls13: true, pq: sec.pq });
         let (ok, sec) = connect("jabber.fr").await;
         assert!(ok.is_ok());
         assert!(sec.dnssec && sec.dane);

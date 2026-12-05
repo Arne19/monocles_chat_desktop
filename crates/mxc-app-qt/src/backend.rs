@@ -48,6 +48,8 @@ pub mod qobject {
         /// Connection security settings (as on monocles Android): TLS 1.3 only (default on) and
         /// enforce DANE (default off). Read from the store on every connection attempt.
         #[qproperty(bool, require_tls13, cxx_name = "requireTls13")]
+        /// "Post-quantum TLS only" (default off): XMPP and HTTP use only X25519MLKEM768.
+        #[qproperty(bool, require_pq_tls, cxx_name = "requirePqTls")]
         #[qproperty(bool, enforce_dane, cxx_name = "enforceDane")]
         /// "DANE pinning" (default on): whether an account's DANE pin enforces DANE.
         #[qproperty(bool, dane_pinning, cxx_name = "danePinning")]
@@ -154,6 +156,10 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "changeRequireTls13"]
         fn change_require_tls13(self: Pin<&mut Backend>, value: bool);
+        /// Set + persist "Post-quantum TLS only" (HTTP at once, XMPP on the next connection).
+        #[qinvokable]
+        #[cxx_name = "changeRequirePqTls"]
+        fn change_require_pq_tls(self: Pin<&mut Backend>, value: bool);
 
         /// Set + persist "Enforce DANE" (applies to the next connection).
         #[qinvokable]
@@ -861,6 +867,7 @@ pub struct BackendRust {
     donation_due: bool,
     support_room_visible: bool,
     require_tls13: bool,
+    require_pq_tls: bool,
     enforce_dane: bool,
     dane_pinning: bool,
     dane_pinned: bool,
@@ -918,6 +925,7 @@ impl Default for BackendRust {
             support_room_visible: true,
             // Android's defaults; the startup check applies the saved choice.
             require_tls13: true,
+            require_pq_tls: false,
             enforce_dane: false,
             dane_pinning: true,
             // the login reads the account's pin
@@ -1001,6 +1009,14 @@ impl qobject::Backend {
     pub fn change_require_tls13(mut self: Pin<&mut Self>, value: bool) {
         self.as_mut().set_require_tls13(value);
         crate::session::set_flag_setting(mxc_proto::connect::SETTING_REQUIRE_TLS13, value);
+    }
+
+    /// QML entry point — set + persist "Post-quantum TLS only". HTTP follows at once (separate
+    /// clients); XMPP on the next connection, like the other connection switches.
+    pub fn change_require_pq_tls(mut self: Pin<&mut Self>, value: bool) {
+        self.as_mut().set_require_pq_tls(value);
+        mxc_proto::connect::set_pq_tls_required(value);
+        crate::session::set_flag_setting(mxc_proto::connect::SETTING_REQUIRE_PQ_TLS, value);
     }
 
     /// QML entry point — set + persist "Enforce DANE".
