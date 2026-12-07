@@ -281,7 +281,21 @@ impl Store {
         // bundle), so carrying the old verdict across would let it swap the identity silently.
         // The encryption paths gate on trust 1 or 3, so an undecided device is skipped until
         // the user decides. Mirrors monocles Android's `SQLiteAxolotlStore.saveIdentity`.
-        let new_trust: i64 = if self.auto_trust_new_keys().await? { 1 } else { 0 };
+        //
+        // Distrust, unlike trust, DOES follow the (JID, key) pair to another device slot: a key
+        // the user disabled (2) on one device stays disabled when it shows up under a new device
+        // id, or replaces the key of another device. Otherwise anyone holding that key could
+        // publish it under a fresh id and be auto-trusted again. Android gets this for free
+        // because its trust is keyed on (JID, fingerprint), not on the device.
+        let distrusted = self.omemo_key_distrusted(account_id, jid, identity_key).await?;
+        let new_trust: i64 = if distrusted {
+            2
+        } else if self.auto_trust_new_keys().await? {
+            1
+        } else {
+            0
+        };
+        let replaced_trust: i64 = if distrusted { 2 } else { 0 };
         sqlx::query!(
             r#"INSERT INTO omemo_identities (account_id, address_jid, device_id, identity_key, trust)
                VALUES (?1, ?2, ?3, ?4, ?5)
@@ -291,13 +305,34 @@ impl Store {
                  trust = CASE
                      WHEN omemo_identities.identity_key = excluded.identity_key
                      THEN omemo_identities.trust
-                     ELSE 0
+                     ELSE ?6
                  END"#,
-            account_id, jid, device_id, identity_key, new_trust,
+            account_id, jid, device_id, identity_key, new_trust, replaced_trust,
         )
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Whether the user disabled (trust 2) this identity key of `jid` on any of its devices.
+    pub async fn omemo_key_distrusted(
+        &self,
+        account_id: i64,
+        jid: &str,
+        identity_key: &[u8],
+    ) -> Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            r#"SELECT 1 FROM omemo_identities
+               WHERE account_id = ?1 AND lower(address_jid) = lower(?2)
+                     AND identity_key = ?3 AND trust = 2
+               LIMIT 1"#,
+        )
+        .bind(account_id)
+        .bind(jid)
+        .bind(identity_key)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(found.is_some())
     }
 
     pub async fn omemo_identity(
@@ -363,6 +398,34 @@ impl Store {
                WHERE account_id = ?1 AND address_jid = ?2 AND device_id = ?3"#,
             account_id, jid, device_id, trust,
         )
+        .execute(self.pool())
+        .await?;
+        // Disabling (2) and enabling (1) are the user's decision about a KEY, so they reach
+        // every device of this JID that carries the same key: otherwise disabling one device
+        // would leave the same key trusted (and encrypted to) under another device id, and
+        // re-enabling would leave stale 2s that keep new device ids with that key disabled
+        // (see `save_omemo_identity`). Enabling only lifts other rows that are disabled; it
+        // never raises an undecided or verified one. Verification (3) itself stays per device,
+        // but it lifts the key's disabled rows to trusted the same way: the user just affirmed
+        // the key, so no stale distrust of it may stay behind.
+        let (set_to, only_from): (i64, Option<i64>) = match trust {
+            2 => (2, None),
+            1 | 3 => (1, Some(2)),
+            _ => return Ok(()),
+        };
+        sqlx::query(
+            r#"UPDATE omemo_identities SET trust = ?3
+               WHERE account_id = ?1 AND lower(address_jid) = lower(?2)
+                     AND identity_key = (SELECT identity_key FROM omemo_identities
+                                         WHERE account_id = ?1 AND address_jid = ?2
+                                               AND device_id = ?4)
+                     AND (?5 IS NULL OR trust = ?5)"#,
+        )
+        .bind(account_id)
+        .bind(jid)
+        .bind(set_to)
+        .bind(device_id)
+        .bind(only_from)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -817,6 +880,80 @@ mod last_resort_prune_tests {
             store.list_omemo_identities(acc, peer).await.unwrap().into_iter().map(|i| i.trust).collect();
         assert_eq!(trust_before, trust_after);
         assert_eq!(store.list_omemo_identities(acc, peer).await.unwrap().len(), 3, "nothing is deleted");
+    }
+
+    /// Disabling a key sticks to the (JID, key) pair: the same key under a new device id, or
+    /// replacing another device's key, stays disabled; trust itself never carries over.
+    #[tokio::test]
+    async fn distrust_follows_the_key_to_other_devices() {
+        let store = Store::open_in_memory().await.expect("open");
+        let acc = store.upsert_account("me@example.org").await.expect("account");
+        let peer = "friend@example.net";
+        let auto = if store.auto_trust_new_keys().await.unwrap() { 1 } else { 0 };
+        let trust = |s: Store, dev: i64| async move {
+            s.omemo_identity(acc, peer, dev).await.unwrap().map(|i| i.trust)
+        };
+        store.save_omemo_identity(acc, peer, 1, &[7; 33]).await.unwrap();
+        store.save_omemo_identity(acc, peer, 2, &[8; 33]).await.unwrap();
+        store.set_omemo_trust(acc, peer, 1, 2).await.unwrap();
+
+        // Same key, new device id (JID case differs): stays disabled.
+        store.save_omemo_identity(acc, "Friend@Example.net", 9, &[7; 33]).await.unwrap();
+        assert_eq!(store.omemo_identity(acc, "Friend@Example.net", 9).await.unwrap().map(|i| i.trust), Some(2));
+        // The disabled key replaces device 2's key: disabled, not reset to undecided.
+        store.save_omemo_identity(acc, peer, 2, &[7; 33]).await.unwrap();
+        assert_eq!(trust(store.clone(), 2).await, Some(2));
+        // A different key on a new device: the normal new-device value.
+        store.save_omemo_identity(acc, peer, 3, &[9; 33]).await.unwrap();
+        assert_eq!(trust(store.clone(), 3).await, Some(auto));
+        // Trust does not carry over: a trusted key under a new device id is a new device.
+        store.set_omemo_trust(acc, peer, 3, 3).await.unwrap();
+        store.save_omemo_identity(acc, peer, 4, &[9; 33]).await.unwrap();
+        assert_eq!(trust(store.clone(), 4).await, Some(auto));
+        // Verification stays on its device (device 4 carries the same key, still `auto`).
+        assert_eq!(trust(store.clone(), 3).await, Some(3));
+    }
+
+    /// Switching a device off or on is a decision about its key: it reaches every device of the
+    /// JID that already carries that key, so the key is never disabled under one id and still
+    /// encrypted to under another; switching on only lifts disabled rows.
+    #[tokio::test]
+    async fn trust_toggle_reaches_every_device_with_the_key() {
+        let store = Store::open_in_memory().await.expect("open");
+        let acc = store.upsert_account("me@example.org").await.expect("account");
+        let peer = "friend@example.net";
+        let auto = if store.auto_trust_new_keys().await.unwrap() { 1 } else { 0 };
+        let trust = |s: Store, dev: i64| async move {
+            s.omemo_identity(acc, peer, dev).await.unwrap().map(|i| i.trust)
+        };
+        store.save_omemo_identity(acc, peer, 1, &[7; 33]).await.unwrap();
+        store.save_omemo_identity(acc, peer, 2, &[7; 33]).await.unwrap();
+        store.save_omemo_identity(acc, peer, 3, &[8; 33]).await.unwrap();
+        store.set_omemo_trust(acc, peer, 3, 1).await.unwrap();
+
+        store.set_omemo_trust(acc, peer, 1, 2).await.unwrap();
+        assert_eq!(trust(store.clone(), 2).await, Some(2), "same key, other device");
+        assert_eq!(trust(store.clone(), 3).await, Some(1), "different key untouched");
+
+        store.set_omemo_trust(acc, peer, 1, 1).await.unwrap();
+        assert_eq!(trust(store.clone(), 2).await, Some(1), "re-enabled with the key");
+        store.save_omemo_identity(acc, peer, 9, &[7; 33]).await.unwrap();
+        assert_eq!(trust(store.clone(), 9).await, Some(auto), "no stale distrust left");
+
+        // Enabling never raises a row that is undecided rather than disabled.
+        store.set_omemo_trust(acc, peer, 2, 0).await.unwrap();
+        store.set_omemo_trust(acc, peer, 1, 1).await.unwrap();
+        assert_eq!(trust(store.clone(), 2).await, Some(0));
+
+        // Verifying a disabled key (e.g. in a call) lifts its other disabled rows to trusted,
+        // not verified, and leaves no stale distrust for new device ids.
+        store.set_omemo_trust(acc, peer, 1, 2).await.unwrap();
+        assert_eq!(trust(store.clone(), 2).await, Some(2));
+        store.set_omemo_trust(acc, peer, 1, 3).await.unwrap();
+        assert_eq!(trust(store.clone(), 1).await, Some(3));
+        assert_eq!(trust(store.clone(), 2).await, Some(1));
+        store.save_omemo_identity(acc, peer, 10, &[7; 33]).await.unwrap();
+        assert_eq!(trust(store.clone(), 10).await, Some(auto));
     }
 
     /// The replay-tracking table is append-only and is the one OMEMO2 write an unauthenticated

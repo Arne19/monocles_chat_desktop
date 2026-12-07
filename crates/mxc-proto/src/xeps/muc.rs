@@ -183,6 +183,7 @@ pub async fn configure_room(
     let mut non_anonymous = false;
     let mut moderation = None;
     let mut occupant_id = false;
+    let mut discovered = false;
     let req = Element::builder("iq", "jabber:client")
         .attr(crate::ncname("type"), "get")
         .attr(crate::ncname("to"), room)
@@ -191,6 +192,7 @@ pub async fn configure_room(
         .build();
     if let Ok(reply) = iq::request(w, req).await {
         if let Some(query) = reply.get_child("query", NS_DISCO_INFO) {
+            discovered = true;
             super::stanza_id::set_supported(cfg.account_id, room, super::stanza_id::advertises(query));
             moderation = super::moderation::advertised(query);
             for f in query.children().filter(|c| c.name() == "feature") {
@@ -205,7 +207,17 @@ pub async fn configure_room(
     }
     super::moderation::set_supported(cfg.account_id, room, moderation);
     set_occupant_id_supported(cfg.account_id, room, occupant_id);
-    store.set_muc_features(conv, members_only, non_anonymous).await?;
+    if discovered {
+        store.set_muc_features(conv, members_only, non_anonymous).await?;
+    } else {
+        // No answer (timeout, error): keep what we knew, like Android, which only updates the
+        // room's configuration on a result. Writing "not private" here would make the MAM
+        // catch-up that follows drop every OMEMO message of a private room (OMEMO is only
+        // processed in private rooms), and the catch-up never fetches them again. A room we
+        // never configured stays "not private" (fail closed).
+        (members_only, non_anonymous) = store.muc_features(conv).await?;
+        tracing::warn!(%room, "muc: disco#info failed, keeping the room's last known features");
+    }
     let omemo_capable = members_only && non_anonymous;
     let _ = events
         .send(Event::MucPrivacy {

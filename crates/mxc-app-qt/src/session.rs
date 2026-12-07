@@ -1189,7 +1189,7 @@ pub fn verify_from_uri(jid: &str, text: &str) -> bool {
 
 /// Set a device's trust (1 = trusted/enabled, 2 = untrusted/disabled, 3 = manually verified).
 /// Optimistically updates the cache so the switch sticks; the core re-emits the authoritative
-/// list on next fetch.
+/// list right after the change (a toggle can also change other devices with the same key).
 pub fn set_trust(jid: String, device_id: i64, trust: i64) {
     {
         let mut map = DEVICE_KEYS.lock().unwrap();

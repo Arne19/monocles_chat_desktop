@@ -1299,13 +1299,33 @@ pub fn eme_hint() -> Element {
 /// PQ identity still enforced); we only re-handshake to a **trusted** device (trust 1 or 3), so a
 /// blind-trust-off user is never silently re-paired to an unverified key; the message carries **no
 /// plaintext**; and it is rate-limited per device to prevent heal storms.
+///
+/// Privacy: a heal is a reply, and any reply tells the sender this device is online. A message
+/// that failed to decrypt vouches for nobody (its `<pq-auth>` only proves the sender holds the
+/// identity it names, which anyone can generate), and trust alone is no guard because
+/// "auto-trust new keys" trusts a stranger's device on first contact. So we heal only for senders
+/// we already know ([`Store::knows_sender`]: roster contact or someone we wrote to), our own
+/// account, or a member of a private group chat (`private_room`: members-only + non-anonymous,
+/// the only rooms OMEMO is offered in), where every member was admitted and already sees our
+/// real JID. Anyone can join any other room, and the heal is a direct message to the sender's
+/// real JID, so there the sender counts as a 1:1 sender. Checked before the bundle fetch, which
+/// is itself a signal to the sender's server. Mirrors
+/// Android's `MessageParser.parseOmemo2Chat`; proto-XEP §4.5.1.
 pub async fn heal_session(
     w: &Writer,
     store: &Store,
     cfg: &AccountConfig,
     sender_bare: &str,
     sender_device: u32,
+    private_room: bool,
 ) -> anyhow::Result<()> {
+    if !private_room
+        && !sender_bare.eq_ignore_ascii_case(cfg.bare())
+        && !store.knows_sender(cfg.account_id, sender_bare).await?
+    {
+        debug!(%sender_bare, sender_device, "omemo: heal — unknown sender, not answering");
+        return Ok(());
+    }
     if !may_heal(cfg.account_id, sender_bare, sender_device) {
         return Ok(());
     }

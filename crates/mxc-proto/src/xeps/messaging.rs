@@ -1471,9 +1471,42 @@ pub async fn handle_incoming(
         return Ok(());
     }
 
+    refresh_room_on_config_change(w, store, cfg, events, msg).await;
+
     let dir = direction_of(msg, cfg.bare());
     let ts = delay_stamp(msg);
     process_payload(w, store, cfg, events, msg, dir, ts, /*live=*/ true, None).await
+}
+
+/// A live notice from a room we are in that its configuration changed (XEP-0045 status 102-104,
+/// 170-174, the same set monocles Android reacts to): discover its features again, so the OMEMO
+/// room gate (proto-XEP §4.6.12, `process_payload`), the heal exception and the lock follow a
+/// room that turns public or private while we sit in it. Only the room sends from its bare JID,
+/// and all this does is re-ask that room. Spawned so a slow room doesn't hold up messages.
+async fn refresh_room_on_config_change(
+    w: &Writer,
+    store: &Store,
+    cfg: &AccountConfig,
+    events: &Sender<Event>,
+    msg: &Element,
+) {
+    let Some(room) = msg.attr("from").filter(|f| !f.is_empty() && !f.contains('/')) else {
+        return;
+    };
+    let Some(x) = msg.get_child("x", NS_MUC_USER) else { return };
+    let changed = x.children().filter(|c| c.name() == "status").any(|c| {
+        matches!(c.attr("code").and_then(|v| v.parse::<u32>().ok()), Some(102..=104 | 170..=174))
+    });
+    if !changed || store.conversation_kind(cfg.account_id, room).await.ok().flatten().as_deref() != Some("muc") {
+        return;
+    }
+    let (w, store, cfg, events, room) =
+        (w.clone(), store.clone(), cfg.clone(), events.clone(), room.to_string());
+    tokio::task::spawn_local(async move {
+        if let Err(e) = super::muc::configure_room(&w, &store, &cfg, &events, &room).await {
+            tracing::warn!(%room, error = %e, "muc configure after configuration change");
+        }
+    });
 }
 
 /// Which stored messages an incoming correction/retraction may target: `(direction, occupant
@@ -1674,6 +1707,31 @@ async fn persist_decrypt_failure(
     stanza_id: Option<String>,
     live: bool,
 ) {
+    persist_failure_placeholder(
+        store, cfg, events, msg, conv, counterpart_full, direction, ts, occupant_id, stanza_id,
+        live, "⚠ This message could not be decrypted.",
+    )
+    .await;
+}
+
+/// The placeholder row behind [`persist_decrypt_failure`], with the text to show. Also used for
+/// OMEMO2 in a room that is not private, which is never decrypted (proto-XEP §4.6.12). The outer
+/// fallback `<body>` only decides whether there is anything to show; its text is never used.
+#[allow(clippy::too_many_arguments)]
+async fn persist_failure_placeholder(
+    store: &Store,
+    cfg: &AccountConfig,
+    events: &Sender<Event>,
+    msg: &Element,
+    conv: i64,
+    counterpart_full: &str,
+    direction: Direction,
+    ts: &str,
+    occupant_id: Option<String>,
+    stanza_id: Option<String>,
+    live: bool,
+    text: &str,
+) {
     if msg.get_child("body", NS_CLIENT).is_none() {
         return; // metadata-only stanza: nothing renderable was lost
     }
@@ -1685,7 +1743,7 @@ async fn persist_decrypt_failure(
         origin_id,
         counterpart: counterpart_full.to_string(),
         direction,
-        body: Some("⚠ This message could not be decrypted.".to_string()),
+        body: Some(text.to_string()),
         encryption: "omemo2-failed".into(),
         reply_to: None,
         omemo_fingerprint: None,
@@ -1936,6 +1994,27 @@ async fn process_payload(
 
     // Recover the per-conversation content: for OMEMO2 the decrypted SCE envelope content
     // (body + ALL metadata); for plaintext, the stanza itself.
+    // OMEMO is only offered in members-only, non-anonymous rooms, so nobody legitimate encrypts
+    // anywhere else. Anyone can join an open room: do not let them make us set up sessions,
+    // consume prekeys or answer. Unknown room features count as public. Covers private messages
+    // through the room too (`bare` is the room JID for both kinds). Mirrors Android's
+    // MessageParser; proto-XEP §4.6.12. Our own echoes were handled above. Nothing is
+    // decrypted; a content message leaves a placeholder, so a member who kept encryption on
+    // after the room turned public does not silently vanish (metadata-only stanzas stay unseen).
+    if (kind == "muc" || kind == "muc_pm")
+        && msg.get_child("encrypted", omemo::NS_OMEMO2).is_some()
+        && !store.muc_omemo_capable(cfg.account_id, &bare).await.unwrap_or(false)
+    {
+        tracing::debug!(room = %bare, kind, "omemo: not decrypting OMEMO2 message in non-private room");
+        persist_failure_placeholder(
+            store, cfg, events, msg, conv, &counterpart_full, direction, &ts,
+            occupant_id.clone(), stanza_id.clone(), live,
+            "⚠ Encrypted message not decrypted: this group chat is not private.",
+        )
+        .await;
+        return Ok(());
+    }
+
     let (content, encryption, fingerprint) =
         if let Some(enc_el) = msg.get_child("encrypted", omemo::NS_OMEMO2) {
             match omemo::decrypt_message(store, cfg, events, enc_el, &omemo_sender_bare, expected_to).await {
@@ -2049,8 +2128,14 @@ async fn process_payload(
                         .and_then(|h| h.attr("sid"))
                         .and_then(|s| s.parse::<u32>().ok())
                     {
+                        // Only private rooms (members-only + non-anonymous) get this far: OMEMO
+                        // in any other room was dropped before decryption.
+                        let private_room = kind == "muc";
                         if let Err(he) =
-                            omemo::heal_session(w, store, cfg, &omemo_sender_bare, sid).await
+                            omemo::heal_session(
+                                w, store, cfg, &omemo_sender_bare, sid, private_room,
+                            )
+                            .await
                         {
                             tracing::warn!(error = %he, "omemo heal failed");
                         }

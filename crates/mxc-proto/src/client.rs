@@ -692,7 +692,14 @@ impl CoreActor {
             }
             Command::SetOmemoTrust { jid, device_id, trust, .. } => {
                 self.store.set_omemo_trust(cfg.account_id, &jid, device_id, trust).await?;
-                Ok(())
+                // Switching a device on or off also changes every other device of this JID with
+                // the same key (Store::set_omemo_trust), which the UI's optimistic update of the
+                // one row cannot know: re-emit the authoritative list for the key screen.
+                if jid == cfg.bare() {
+                    self.emit_own_keys(cfg, cfg.account_id).await
+                } else {
+                    self.emit_contact_keys(cfg.account_id, jid).await
+                }
             }
             Command::FetchOwnKeys { account_id } => self.emit_own_keys(cfg, account_id).await,
             Command::ResetOmemo2Identities { account_id } => {

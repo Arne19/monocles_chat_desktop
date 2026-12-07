@@ -1491,6 +1491,25 @@ impl Store {
         }
     }
 
+    /// Whether we already have a relationship with `jid`: a roster contact, or a 1:1 chat in
+    /// which we have sent something. Gates replies that would tell the sender this device is
+    /// online, such as an OMEMO2 session heal (mirrors Android's `trustedOrPreviouslyResponded`).
+    pub async fn knows_sender(&self, account_id: i64, jid: &str) -> Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            r#"SELECT 1 FROM roster WHERE account_id = ?1 AND lower(jid) = lower(?2)
+               UNION ALL
+               SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+               WHERE c.account_id = ?1 AND lower(c.jid) = lower(?2) AND c.kind = 'chat'
+                     AND m.direction = 'out'
+               LIMIT 1"#,
+        )
+        .bind(account_id)
+        .bind(jid)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(found.is_some())
+    }
+
     // ---- Encrypted-MUC support (room privacy features + occupant real JIDs) ----
 
     /// Cache a room's two privacy features (from disco#info). Together they decide whether
@@ -1818,6 +1837,39 @@ mod sender_auth_tests {
         assert!(store.auto_download_allowed(private).await.unwrap(), "private group");
         assert!(!store.auto_download_allowed(pm).await.unwrap(), "room PM");
         assert!(!store.auto_download_allowed(9999).await.unwrap(), "no such conversation");
+    }
+
+    /// Heals go only to roster contacts and to people we have written to in a 1:1 chat; a
+    /// stranger who merely wrote to us (or shares a room with us) does not count.
+    #[tokio::test]
+    async fn knows_sender_only_for_contacts_and_people_we_wrote_to() {
+        let store = Store::open_in_memory().await.unwrap();
+        let acc = store.upsert_account("me@example.org").await.unwrap();
+        store
+            .replace_roster_item(
+                acc,
+                &crate::roster::RosterItem {
+                    jid: "Friend@example.org".into(),
+                    name: None,
+                    subscription: "none".into(),
+                    ask: None,
+                    groups: None,
+                },
+            )
+            .await
+            .unwrap();
+        let answered = store.conversation_id(acc, "answered@example.net", "chat").await.unwrap();
+        store.insert_message(&msg(answered, "a1", Direction::Out, None)).await.unwrap();
+        let stranger = store.conversation_id(acc, "stranger@example.net", "chat").await.unwrap();
+        store.insert_message(&msg(stranger, "s1", Direction::In, None)).await.unwrap();
+        let room = store.upsert_muc(acc, "room@muc.example.org", None, Some("me"), true).await.unwrap();
+        store.insert_message(&msg(room, "r1", Direction::Out, None)).await.unwrap();
+
+        assert!(store.knows_sender(acc, "friend@example.org").await.unwrap(), "roster contact");
+        assert!(store.knows_sender(acc, "Answered@example.net").await.unwrap(), "we wrote to them");
+        assert!(!store.knows_sender(acc, "stranger@example.net").await.unwrap(), "only wrote to us");
+        assert!(!store.knows_sender(acc, "room@muc.example.org").await.unwrap(), "a room is no 1:1 chat");
+        assert!(!store.knows_sender(acc, "nobody@example.net").await.unwrap(), "unknown");
     }
 
     /// A reply in a room is resolved by the room's stanza-id, never by an origin-id; a
